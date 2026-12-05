@@ -91,6 +91,7 @@
  *   feedback         live rpm / degrees travelled
  *   i2c_cmd          I2C command input
  *   serial_cmd       USB serial command input (same codes, held until changed)
+ *   debug_print      status line over USB serial (received codes, target / actual rpm, result); d toggles
  *   main.cpp         setup() / loop()
  */
 
@@ -105,6 +106,7 @@
 #include "feedback.h"
 #include "i2c_cmd.h"
 #include "serial_cmd.h"
+#include "debug_print.h"
 // #include "homing.h"   // HOME FEATURE DISABLED for now - uncomment the lines marked "HOME" to bring it back
 
 void setup() {
@@ -151,4 +153,5 @@ void loop() {
   }
   updateMotion();
   telemetryTick();
+  debugTick();
 }

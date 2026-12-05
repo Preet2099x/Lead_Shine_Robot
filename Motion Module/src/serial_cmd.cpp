@@ -2,6 +2,7 @@
 #include "var.h"
 #include "command.h"
 #include "feedback.h"
+#include "debug_print.h"
 // #include "homing.h"   // HOME FEATURE DISABLED for now - uncomment the lines marked "HOME" to bring it back
 
 // Typed motion codes are HELD: the code is re-sent every KEEPALIVE_MS so the robot keeps moving past
@@ -27,6 +28,7 @@ static void printHelp() {
   Serial.println("  z         zero the degrees-travelled counters         ?  this help");
   // HOME: Serial.println("  h         TEST: home - both wheels run back at 300 rpm to 0 revolutions and 0 degrees (s or any motion code aborts)");
   Serial.println("  p         start / stop the live rpm + degrees printout (off at boot)");
+  Serial.println("  d         stop / start the debug status line: received codes, target / actual rpm, result (on at boot)");
 }
 
 static void stopHeld() {
@@ -41,6 +43,7 @@ static void handleLine(const char *line) {
 
   if ((*line >= '0' && *line <= '9') || *line == '-') {
     int v = atoi(line);
+    debugRx(v, true);
     if (v == 0) { stopHeld(); Serial.println("serial: stop"); return; }
     if (v == EMERGENCY_ON_CODE) { heldMotion = 0; setCommand(v); return; }   // emergency ON, never held
     if (v == EMERGENCY_OFF_CODE) { setCommand(v); return; }                  // emergency OFF, never held
@@ -59,12 +62,17 @@ static void handleLine(const char *line) {
     case 'z': case 'Z': resetTravel(); Serial.println("serial: travel counters zeroed"); break;
     case 'b': case 'B':   // both brake codes at the same moment, as a sender does with both buttons held
       heldMotion = 0;
+      debugRx(BRAKE_CODE_A, true);
+      debugRx(BRAKE_CODE_B, true);
       setCommand(BRAKE_CODE_A);
       setCommand(BRAKE_CODE_B);
       Serial.println("serial: 62 + 72 (both brakes)");
       break;
     case 'p': case 'P':
       Serial.println(toggleTelemetry() ? "serial: live print ON (p to stop)" : "serial: live print OFF (p to start)");
+      break;
+    case 'd': case 'D':
+      Serial.println(toggleDebugPrint() ? "serial: debug status ON (d to stop)" : "serial: debug status OFF (d to start)");
       break;
     // case 'h': case 'H': heldMotion = 0; homingStart(true); break;   // HOME   // TEST: home = back to 0 revolutions and 0 degrees
     case '?':           printHelp(); break;
@@ -96,6 +104,7 @@ void serialCmdTick() {
   }
   if (heldMotion != 0 && millis() - lastKeep >= KEEPALIVE_MS) {
     lastKeep = millis();
+    debugRx(heldMotion, true);
     setCommand(heldMotion);
   }
 }

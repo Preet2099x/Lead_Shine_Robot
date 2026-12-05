@@ -18,6 +18,7 @@ struct Drive {
   bool     needsSetup;
   bool     bootupSeen;
   bool     reportedOffline;
+  bool     answering;     // during a drive emergency: replied to the last recovery poll
   uint8_t  rpdoType;      // 1 = synchronous, 255 = asynchronous, 0 = RPDO not configured (SDO fallback)
   bool     acked;         // TPDO1 (statusword) received since the last cycle
   uint8_t  missed;        // cycles in a row without an acknowledgment

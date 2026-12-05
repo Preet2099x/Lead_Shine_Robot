@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include "var.h"
 #include "command.h"
+#include "debug_print.h"
 
 // ---------------- I2C commands ----------------
 
@@ -20,8 +21,12 @@ static void receiveEvent(int bytesReceived) {
   char *p = buf;
   while (*p == ' ' || *p == '\r' || *p == '\n') p++;
   if ((*p >= '0' && *p <= '9') || *p == '-') {
+    if (i2cNew) debugI2cOverwritten();
     i2cValue = atoi(p);
     i2cNew = true;
+    debugRx(i2cValue, false);
+  } else {
+    debugBadI2c(buf, n);
   }
 }
 

@@ -643,3 +643,24 @@ void updateMotion() {
 }
 
 int32_t currentNormalRpm() { return normalRpm; }
+
+CommandStatus commandStatus() {
+  CommandStatus s = {};
+  Wheels w;
+  s.cmd = motionCmd;
+  s.knownMotion = motionToWheels(motionCmd, w);
+  s.brakeCode = brakeCode;
+  s.brakeMask = brakeCode != 0 ? lastBrakeMask : 0;
+  s.brakeLock = brakeLock;
+  s.ramping = ramping;
+  s.straightBoost = straightBoost;
+  s.turnBoost = turnBoost;
+  for (uint8_t i = 0; i < NUM_DRIVES; i++) {
+    // a reversal's final target is already in goalNow while the stop phase runs
+    s.goal[i] = goalNow[i] * DRIVE_CFG[i].sign;
+    s.now[i] = cmdNow[i] * DRIVE_CFG[i].sign;
+  }
+  return s;
+}
+
+// sudo stty -F /dev/ttyACM0 115200 raw -echo && sudo cat /dev/ttyACM0

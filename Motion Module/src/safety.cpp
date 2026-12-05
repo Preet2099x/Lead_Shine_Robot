@@ -57,10 +57,13 @@ void recoverTick() {
   static uint32_t last = 0;
   if (millis() - last < RECOVER_POLL_MS) return;
   last = millis();
-  for (Drive &d : drives) {
+  bool all = true;
+  for (Drive &d : drives) {  // ask every drive, so the debug line can show which one is silent
     int32_t sw;
-    if (!sdoRead(d, OD_STATUSWORD, 0, sw, true)) return;
+    d.answering = sdoRead(d, OD_STATUSWORD, 0, sw, true);
+    all &= d.answering;
   }
+  if (!all) return;
   Serial.println("All drives answering again - restarting them");
   initDrives();
   for (Drive &d : drives)
