@@ -26,9 +26,10 @@ static const int32_t  TURBO_TURN_RPM   = 700;       // fastest in-place turn wit
 //   full ACCEL_RPM_PER_S up to TAPER_LOW_RPM, falling linearly to ACCEL_HIGH_RPM_PER_S at TAPER_HIGH_RPM.
 // Speed-ups to high speed take HIGH_ACCEL_TIME_SCALE longer, and inside such a speed-up the acceleration
 // eases off as the speed rises (firm at low speed, gentle near the top - no hard arrival at high speed).
-// Slowing down / stopping takes DECEL_TIME_RATIO x the plain acceleration time (not scaled).
+// Slowing down to a lower speed takes DECEL_TIME_RATIO x the plain acceleration time (not scaled).
+// Stopping (to 0) has its own curve, see STOP_* below.
 // Example with the defaults: 0 -> 500 in 0.5 s, 0 -> 700 in 0.7 s (unchanged), 0 -> 1000 in 1.5 s,
-// 0 -> 1500 in 3.8 s; stops: 1000 -> 0 in 0.62 s, 500 -> 0 in 0.25 s.
+// 0 -> 1500 in 3.8 s.
 static const float    ACCEL_RPM_PER_S      = 1000;  // average acceleration (speed change / time) at low speed
 static const float    ACCEL_HIGH_RPM_PER_S = 470;   // ...at TAPER_HIGH_RPM and above
 static const float    TAPER_LOW_RPM        = 700;   // full rate up to this speed
@@ -39,6 +40,16 @@ static const float    DECEL_TIME_RATIO     = 0.5;   // deceleration time / accel
 static const float    CURVE_JERK_FRACTION  = 0.25;  // share of the curve spent in EACH jerk phase (0.05..0.5).
                                                     // Higher = softer start/end but higher peak; 0.5 = no constant part.
                                                     // Peak acceleration = average / (1 - this): 0.25 -> 1.33 x average.
+// ---- Stopping (0, a non-motion code, command timeout, and the stop phase of a reversal) ----
+// Jerk-limited stop with fixed braking limits (stop_curve.h), so it fits any speed: braking builds up over
+// STOP_JERK_MS, holds at STOP_DECEL_RPM_PER_S, then eases off at the same jerk (soft landing). Motor rpm,
+// measured on the faster wheel; the other wheel stays in proportion, so an arc stops along its path.
+// Stop times with the defaults: 200 rpm 0.23 s, 500 rpm 0.37 s, 1000 rpm 0.54 s, 2000 rpm 0.88 s.
+static const float    STOP_DECEL_RPM_PER_S = 3000;  // strongest braking. Higher = shorter stop at high speed
+static const float    STOP_JERK_MS         = 170;   // time to build up to that. Higher = softer (and longer) stop
+static const float    STOP_TAIL_MS         = 40;    // very end of the landing: higher = gentler, longer last bit
+static const float    STOP_END_RPM         = 10;    // below this the wheel is set to 0
+
 // Steering while moving: the speed DIFFERENCE between the wheels ((L - R) / 2) changes at this average rate,
 // separately from the forward speed. High = the robot stops / starts curving almost at once when you
 // switch between arcs and turns (no leftover arcing). Example: arc 111 (L 360 / R 500) -> arc 121 (L 500 / R 360):
@@ -55,7 +66,8 @@ static const float    DRIVE_RAMP_MARGIN    = 1.5;   // the drive's own ramp (608
                                                     // smooths the 10 ms steps into straight lines instead of jumping
 static const uint32_t RAMP_RPM_PER_S   = 1000;      // plain drive-side ramp, only used at drive setup and after the home move
 static const uint32_t HARD_STOP_RPM_PER_S = 60000;  // drive-side ramp for aborts (home abort): the drive's factory 6084h
-static const uint32_t COMMAND_TIMEOUT_MS = 300;     // no command for this long -> stop (old module: 1000 ms). The sender must re-send faster than this.
+static const uint32_t COMMAND_TIMEOUT_MS = 150;     // no command for this long -> stop (old module: 1000 ms). The sender must re-send faster than this:
+                                                    // if the robot stutters while a button is held, raise it.
 static const bool     KILL_ON_STOP     = true;      // when the stop ramp reaches 0, also disable the drives (6040h = 0x0000): torque is cut.
                                                     // They re-enable by themselves on the next motion command.
 static const uint32_t REFRESH_MS       = 250;       // re-send the current targets this often while moving

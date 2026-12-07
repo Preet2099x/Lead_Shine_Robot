@@ -26,6 +26,7 @@ static void printHelp() {
   Serial.println("            after 0 / s (stopping) -> 62 or 72 stops both motors at once");
   Serial.println("  b         62 + 72 together (both brakes) -> sudden stop, stays stopped until the next motion code");
   Serial.println("  z         zero the degrees-travelled counters         ?  this help");
+  Serial.println("  m         print the Teensy serial number and module name (no Enter needed)");
   // HOME: Serial.println("  h         TEST: home - both wheels run back at 300 rpm to 0 revolutions and 0 degrees (s or any motion code aborts)");
   Serial.println("  p         start / stop the live rpm + degrees printout (off at boot)");
   Serial.println("  d         stop / start the debug status line: received codes, target / actual rpm, result (on at boot)");
@@ -87,7 +88,10 @@ void serialCmdTick() {
   static uint8_t n = 0;
   while (Serial.available()) {
     char c = Serial.read();
-    if (c == '\n' || c == '\r') {
+    if (c == 'm') {  // identify: acts at once, the host may send it without Enter
+      n = 0;
+      printIdentity();
+    } else if (c == '\n' || c == '\r') {
       buf[n] = '\0';
       n = 0;
       handleLine(buf);

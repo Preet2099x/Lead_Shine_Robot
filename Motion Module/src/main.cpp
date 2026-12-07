@@ -45,7 +45,8 @@
  * Speed changes (start, speed up, slow down, reverse, stop): the Teensy moves the commanded speed along a
  * jerk-limited S-curve (smooth jerk-in, constant acceleration, smooth jerk-out), a new target every
  * RAMP_TICK_MS. The time adapts to the change: gentler at high speed, and slowing down takes DECEL_TIME_RATIO
- * of the acceleration time. Both wheels share one duration, so they arrive together and arcs stay on their
+ * of the acceleration time. Stopping has its own jerk-limited curve with fixed braking limits (stop_curve.h,
+ * STOP_* in config.h). Both wheels share one duration, so they arrive together and arcs stay on their
  * curve during the change. All settings are in config.h (see command.cpp for the curve).
  *
  * Stopping: 0, any non-motion code, or no command for COMMAND_TIMEOUT_MS -> S-curve to zero. With
@@ -67,6 +68,7 @@
  *
  * USB serial (115200) prints status / faults and also takes the same command codes (type a number + Enter).
  * A typed motion code is held until you type another one, 0 / s (stop), or close the terminal. See serial_cmd.cpp.
+ * 'm' (no Enter needed) answers "<Teensy serial> | Motion Module", as the Power Module does.
  *
  * Wiring (one transceiver per bus, e.g. SN65HVD230 at 3.3V with Rs pin to GND):
  *   CAN1: Teensy pin 22 (CTX1) -> transceiver TXD, pin 23 (CRX1) -> transceiver RXD
@@ -108,6 +110,20 @@
 #include "serial_cmd.h"
 #include "debug_print.h"
 // #include "homing.h"   // HOME FEATURE DISABLED for now - uncomment the lines marked "HOME" to bring it back
+
+// Same number the old modules report (matches the Teensy's USB serial number)
+static uint32_t getTeensySerial() {
+  uint32_t num = HW_OCOTP_MAC0 & 0xFFFFFF;
+  if (num < 10000000) num = num * 10;
+  return num;
+}
+
+// Send 'm' on USB serial and the board says what it is
+void printIdentity() {
+  Serial.print(getTeensySerial());
+  Serial.print(" | ");
+  Serial.println("Motion Module");
+}
 
 void setup() {
   Serial.begin(115200);

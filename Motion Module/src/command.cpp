@@ -3,6 +3,7 @@
 #include "can_bus.h"
 #include "servo.h"
 #include "safety.h"
+#include "stop_curve.h"
 // #include "homing.h"   // HOME FEATURE DISABLED for now - uncomment the lines marked "HOME" to bring it back
 
 // ---------------- Motion commands -> wheel speeds ----------------
@@ -106,8 +107,8 @@ static bool motionToWheels(int cmd, Wheels &w) {
   if (cmd >= 41  && cmd <= 50)  { w = followTurn(cmd, 41, -1);  return true; }  // same way as 11-20
   if (cmd >= 111 && cmd <= 120) { w = arc(ARC_INNER_PCT_FWD, cmd, 111, +1, true);  return true; }  // L slower
   if (cmd >= 121 && cmd <= 130) { w = arc(ARC_INNER_PCT_FWD, cmd, 121, +1, false); return true; }  // R slower
-  if (cmd >= 211 && cmd <= 220) { w = arc(ARC_INNER_PCT_BWD, cmd, 211, -1, true);  return true; }  // L slower
-  if (cmd >= 221 && cmd <= 230) { w = arc(ARC_INNER_PCT_BWD, cmd, 221, -1, false); return true; }  // R slower
+  if (cmd >= 211 && cmd <= 220) { w = arc(ARC_INNER_PCT_BWD, cmd, 211, -1, false); return true; }  // R slower
+  if (cmd >= 221 && cmd <= 230) { w = arc(ARC_INNER_PCT_BWD, cmd, 221, -1, true);  return true; }  // L slower
   return false;
 }
 
@@ -355,6 +356,9 @@ static float shapeSpeed(float p) {
 // release) or keeps its speed (straight <-> arc: the outer wheel) use one shared curve for both wheels
 // instead, so the robot starts and stops along its path, no wheel spins backwards, no wheel speeds up during
 // a stop, and a wheel that is not braked / not changing keeps exactly its speed.
+// Stopping does not use the fixed-time S-curve but StopCurve (stop_curve.h): fixed jerk / braking limits that
+// start from the current speed AND acceleration, applied to the faster wheel; the other one follows in
+// proportion.
 // Reversing (forward <-> backward) is done in two phases: first exactly the stop curve down to 0 (same fast
 // deceleration as the stop command, torque stays on), then the start curve up to the new direction.
 
@@ -371,6 +375,12 @@ static bool     ramping = false;
 static bool     killAtEnd = false;              // this curve is a stop: cut torque when it reaches 0
 static uint32_t rampStart = 0, rampTick = 0;
 static uint8_t  lastBrakeMask = 0;              // wheel brake (62 / 72) of the current goal, bit 0 = L, bit 1 = R
+static bool      stopping = false;              // the current curve is a stop (stopCurve instead of the S-curve)
+static StopCurve stopCurve;                     // runs the faster wheel's speed down to 0
+static float     stopSpeed = 0;                 // that wheel's speed when the stop began
+static int32_t   stopFrom[NUM_DRIVES];          // both drive speeds when the stop began
+static float     accelNow[NUM_DRIVES] = {0};    // change of the commanded drive speeds, rpm/s (0 when steady)
+static uint32_t  stepMs = 0;                    // time of the last curve step
 
 static bool allZero(const int32_t s[NUM_DRIVES]) {
   for (uint8_t i = 0; i < NUM_DRIVES; i++)
@@ -385,12 +395,35 @@ static float forwardSpeed(const int32_t s[NUM_DRIVES]) {
 
 // Forget the current motion (emergency, or the drives would not enable): everything is at 0
 static void resetMotion() {
-  for (uint8_t i = 0; i < NUM_DRIVES; i++) cmdNow[i] = goalNow[i] = 0;
-  ramping = hasPending = false;
+  for (uint8_t i = 0; i < NUM_DRIVES; i++) {
+    cmdNow[i] = goalNow[i] = 0;
+    accelNow[i] = 0;
+  }
+  ramping = hasPending = stopping = false;
   lastBrakeMask = 0;
 }
 
 static uint32_t clampMs(float ms, uint32_t lo) { return (uint32_t)constrain(ms, (float)lo, (float)RAMP_MAX_MS); }
+
+// Starts a stop from whatever the wheels are doing now, including a speed change that is still running.
+static void startStop() {
+  uint8_t ref = abs(cmdNow[1]) > abs(cmdNow[0]) ? 1 : 0;  // the faster wheel sets the braking
+  for (uint8_t i = 0; i < NUM_DRIVES; i++) {
+    stopFrom[i] = cmdNow[i];
+    rampTo[i] = 0;
+  }
+  stopSpeed = (float)abs(cmdNow[ref]);
+  float braking = cmdNow[ref] >= 0 ? -accelNow[ref] : accelNow[ref];  // + = already slowing down
+  stopCurve.begin(stopSpeed, constrain(braking, -ACCEL_RPM_PER_S * 1.5f, STOP_DECEL_RPM_PER_S));
+
+  StopCurve preview = stopCurve;  // run a copy to know how long it will take (for the log)
+  uint32_t ms = RAMP_TICK_MS;
+  while (ms < RAMP_MAX_MS && !preview.step(RAMP_TICK_MS / 1000.0f)) ms += RAMP_TICK_MS;
+  durV = durW = ms;
+
+  for (Drive &d : drives)
+    if (d.online) setRamp(d, (uint32_t)(STOP_DECEL_RPM_PER_S * DRIVE_RAMP_MARGIN));
+}
 
 // Starts the curves from the current command to `want`. Wheels in `fastMask` were just let go by the wheel
 // brake (62 / 72) while the other wheel is moving: they get back to speed on a very short S-curve
@@ -398,6 +431,22 @@ static uint32_t clampMs(float ms, uint32_t lo) { return (uint32_t)constrain(ms, 
 static void startRamp(const int32_t want[NUM_DRIVES], uint8_t fastMask = 0) {
   bool stop = allZero(want);
   bool fromRest = allZero(cmdNow);
+  stopping = stop;
+  stepMs = millis() - RAMP_TICK_MS;
+  if (stop) {
+    startStop();
+    shapeOn = false;
+    rampStart = millis();
+    rampTick = rampStart - RAMP_TICK_MS;  // first step goes out immediately
+    ramping = true;
+    killAtEnd = KILL_ON_STOP && !hasPending;  // a reversal keeps torque on through zero
+    if (hasPending)
+      Serial.printf("cmd %d -> reverse: stop in %lu ms, then L %ld rpm, R %ld rpm\n", motionCmd, (unsigned long)durV,
+                    (long)pending[0], (long)pending[1]);
+    else
+      Serial.printf("cmd %d -> stop from %ld rpm in %lu ms\n", motionCmd, (long)stopSpeed, (unsigned long)durV);
+    return;
+  }
   for (uint8_t i = 0; i < NUM_DRIVES; i++) {
     rFrom[i] = (float)(cmdNow[i] * DRIVE_CFG[i].sign);
     rTo[i] = (float)(want[i] * DRIVE_CFG[i].sign);
@@ -412,11 +461,11 @@ static void startRamp(const int32_t want[NUM_DRIVES], uint8_t fastMask = 0) {
   for (uint8_t i = 0; i < NUM_DRIVES; i++) wheelFixed |= rFrom[i] == rTo[i] || rFrom[i] == 0.0f || rTo[i] == 0.0f;
 
   bool fast = false;  // brake release
-  sharedCurve = stop || fromRest || wheelFixed;
+  sharedCurve = fromRest || wheelFixed;
   if (sharedCurve) {  // one shared curve: each wheel goes straight to its target
     float t = 0;
     for (uint8_t i = 0; i < NUM_DRIVES; i++) {
-      bool f = !stop && !fromRest && (fastMask & (1u << i));
+      bool f = !fromRest && (fastMask & (1u << i));
       fast |= f;
       t = max(t, f ? fabsf((float)(want[i] - cmdNow[i])) * 1000.0f / BRAKE_RELEASE_RPM_PER_S
                    : changeMs(cmdNow[i], want[i]));
@@ -444,13 +493,10 @@ static void startRamp(const int32_t want[NUM_DRIVES], uint8_t fastMask = 0) {
   rampStart = millis();
   rampTick = rampStart - RAMP_TICK_MS;  // first step goes out immediately
   ramping = true;
-  killAtEnd = stop && KILL_ON_STOP && !hasPending;  // a reversal keeps torque on through zero
-  if (stop && hasPending)
-    Serial.printf("cmd %d -> reverse: stop in %lu ms, then L %ld rpm, R %ld rpm\n", motionCmd, (unsigned long)durV,
-                  (long)pending[0], (long)pending[1]);
-  else if (stop || fromRest || fast)
+  killAtEnd = false;
+  if (fromRest || fast)
     Serial.printf("cmd %d -> L %ld rpm, R %ld rpm, %s in %lu ms%s\n", motionCmd, (long)want[0], (long)want[1],
-                  stop ? "stop" : fromRest ? "start" : "brake release", (unsigned long)durV,
+                  fromRest ? "start" : "brake release", (unsigned long)durV,
                   shapeOn ? " (easing off at high speed)" : "");
   else
     Serial.printf("cmd %d -> L %ld rpm, R %ld rpm, speed in %lu ms%s, steering in %lu ms\n", motionCmd,
@@ -462,26 +508,39 @@ static void startRamp(const int32_t want[NUM_DRIVES], uint8_t fastMask = 0) {
 static void rampStep() {
   if (millis() - rampTick < RAMP_TICK_MS) return;
   rampTick = millis();
-  float t = (float)(millis() - rampStart);
-  float xv = t / (float)durV, xw = t / (float)durW;
-  bool done = xv >= 1.0f && xw >= 1.0f;
-  float sv = sCurve(xv);
-  if (shapeOn) sv = shapeSpeed(sv);           // speed-up into high speed: ease off as the speed rises
-  float sw = sharedCurve ? sv : sCurve(xw);   // shared curve: both wheels stay in proportion
-  float v = vFrom + (vTo - vFrom) * sv;
-  float w = wFrom + (wTo - wFrom) * sw;
-  for (uint8_t i = 0; i < NUM_DRIVES; i++) {
-    if (done) { cmdNow[i] = rampTo[i]; continue; }
-    float r = i == 0 ? v + w : v - w;
-    // A wheel never turns the other way unless it starts or ends that way
-    if (rFrom[i] >= 0 && rTo[i] >= 0) r = max(r, 0.0f);
-    else if (rFrom[i] <= 0 && rTo[i] <= 0) r = min(r, 0.0f);
-    if (motorMaxRpm > 0) r = constrain(r, -(float)motorMaxRpm, (float)motorMaxRpm);
-    cmdNow[i] = (int32_t)lroundf(r) * DRIVE_CFG[i].sign;
+  float dt = constrain((float)(rampTick - stepMs) / 1000.0f, 0.001f, 0.05f);  // a late loop must not jump
+  stepMs = rampTick;
+  int32_t before[NUM_DRIVES];
+  for (uint8_t i = 0; i < NUM_DRIVES; i++) before[i] = cmdNow[i];
+
+  bool done;
+  if (stopping) {
+    done = stopCurve.step(dt);
+    float k = stopSpeed > 0.0f ? stopCurve.v / stopSpeed : 0.0f;  // both wheels in proportion
+    for (uint8_t i = 0; i < NUM_DRIVES; i++) cmdNow[i] = done ? 0 : (int32_t)lroundf((float)stopFrom[i] * k);
+  } else {
+    float t = (float)(millis() - rampStart);
+    float xv = t / (float)durV, xw = t / (float)durW;
+    done = xv >= 1.0f && xw >= 1.0f;
+    float sv = sCurve(xv);
+    if (shapeOn) sv = shapeSpeed(sv);           // speed-up into high speed: ease off as the speed rises
+    float sw = sharedCurve ? sv : sCurve(xw);   // shared curve: both wheels stay in proportion
+    float v = vFrom + (vTo - vFrom) * sv;
+    float w = wFrom + (wTo - wFrom) * sw;
+    for (uint8_t i = 0; i < NUM_DRIVES; i++) {
+      if (done) { cmdNow[i] = rampTo[i]; continue; }
+      float r = i == 0 ? v + w : v - w;
+      // A wheel never turns the other way unless it starts or ends that way
+      if (rFrom[i] >= 0 && rTo[i] >= 0) r = max(r, 0.0f);
+      else if (rFrom[i] <= 0 && rTo[i] <= 0) r = min(r, 0.0f);
+      if (motorMaxRpm > 0) r = constrain(r, -(float)motorMaxRpm, (float)motorMaxRpm);
+      cmdNow[i] = (int32_t)lroundf(r) * DRIVE_CFG[i].sign;
+    }
   }
+  for (uint8_t i = 0; i < NUM_DRIVES; i++) accelNow[i] = done ? 0.0f : (float)(cmdNow[i] - before[i]) / dt;
   applySpeeds(cmdNow);
   if (!done) return;
-  ramping = false;
+  ramping = stopping = false;
   if (hasPending) {  // reversal: the stop phase is done, now the start curve in the new direction
     hasPending = false;
     startRamp(pending);
