@@ -81,10 +81,15 @@ static const uint32_t START_RAMP_MS        = 2000;  // every start from standsti
 static const uint32_t CMD2_START_RAMP_MS   = 2700;  // command 2 starts from standstill more gently than START_RAMP_MS
 static const float    CMD1_ACCEL_SCALE     = 1.5;   // command 1 speeds up this much faster (1.5 = +50% acceleration)
 // Driving / arc -> turn 11-30: time = forward speed / this rate, but at least TURN_ENTRY_MIN_MS.
-static const float    TURN_ENTRY_RPM_PER_S = 1100;  // average slow-down rate, LOWER = smoother
-static const uint32_t TURN_ENTRY_MIN_MS    = 600;
+static const float    TURN_ENTRY_RPM_PER_S = 1300;  // average slow-down rate, LOWER = smoother
+static const uint32_t TURN_ENTRY_MIN_MS    = 500;
 static const float    TURN_ENTRY_BACK_RPM_PER_S = 2200;  // the same two settings when driving BACKWARD
 static const uint32_t TURN_ENTRY_BACK_MIN_MS    = 300;
+// Turns 11-30 from standstill when the speed is above the default (or turbo turn): start at TURN_STEP_START_RPM,
+// then add TURN_STEP_RPM every TURN_STEP_MS until the selected turn speed is reached.
+static const int32_t  TURN_STEP_START_RPM  = 150;
+static const int32_t  TURN_STEP_RPM        = 30;
+static const uint32_t TURN_STEP_MS         = 100;
 static const uint32_t RAMP_MIN_MS          = 80;    // shortest speed change
 static const uint32_t RAMP_MAX_MS          = 2000;  // longest speed change: any speed is reached within this.
                                                     // Changes that would take longer are squeezed into it, so they

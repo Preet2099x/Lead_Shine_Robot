@@ -391,6 +391,7 @@ static float     stopSpeed = 0;                 // that wheel's speed when the s
 static bool      suddenKillPending = false;    // torque cut scheduled (sudden stop, or end of a 1 / 2 stop)
 static uint32_t  suddenKillAt = 0;
 static uint32_t  fixedStopMs = 0;               // length of the current 1 / 2 S-curve stop
+static bool      stepTurn = false;              // this curve is a stepped turn start
 static bool      fixedStop = false;             // this stop is the fixed-time S-curve (stopping out of 1 / 2)
 static int       lastMoveCmd = 0;               // motion command of the latest non-zero target
 static int       stoppingFromCmd = 0;           // ...and of the one before the target now being started
@@ -457,6 +458,7 @@ static void startStop() {
 // brake (62 / 72) while the other wheel is moving: they get back to speed on a very short S-curve
 // (BRAKE_RELEASE_RPM_PER_S), so both wheels run at the same speed again almost at once (no leftover arcing).
 static void startRamp(const int32_t want[NUM_DRIVES], uint8_t fastMask = 0) {
+  stepTurn = false;
   bool stop = allZero(want);
   bool fromRest = allZero(cmdNow);
   stopping = stop;
@@ -479,6 +481,23 @@ static void startRamp(const int32_t want[NUM_DRIVES], uint8_t fastMask = 0) {
     rFrom[i] = (float)(cmdNow[i] * DRIVE_CFG[i].sign);
     rTo[i] = (float)(want[i] * DRIVE_CFG[i].sign);
     rampTo[i] = want[i];
+  }
+  // In-place turn 11-30 from standstill at a raised speed: start slow and add speed every TURN_STEP_MS.
+  // (Not for driving / arc -> turn: there the robot is moving, so fromRest is false.)
+  int32_t turnTarget = abs(want[0]);
+  if (fromRest && motionCmd >= 11 && motionCmd <= 30 && (normalRpm > NORMAL_RPM || turnBoost) &&
+      turnTarget > TURN_STEP_START_RPM) {
+    stepTurn = true;
+    durV = durW = (uint32_t)((turnTarget - TURN_STEP_START_RPM + TURN_STEP_RPM - 1) / TURN_STEP_RPM) * TURN_STEP_MS;
+    for (Drive &d : drives)  // drive ramp a bit above the step rate, so the steps blend into one smooth climb
+      if (d.online) setRamp(d, (uint32_t)(TURN_STEP_RPM * 1000.0f / TURN_STEP_MS * DRIVE_RAMP_MARGIN));
+    shapeOn = false;
+    rampStart = millis();
+    rampTick = rampStart - RAMP_TICK_MS;
+    ramping = true;
+    killAtEnd = false;
+    Serial.printf("cmd %d -> turn %ld rpm, stepping up over %lu ms\n", motionCmd, (long)turnTarget, (unsigned long)durV);
+    return;
   }
   vFrom = (rFrom[0] + rFrom[1]) * 0.5f;  wFrom = (rFrom[0] - rFrom[1]) * 0.5f;
   vTo   = (rTo[0] + rTo[1]) * 0.5f;      wTo   = (rTo[0] - rTo[1]) * 0.5f;
@@ -569,6 +588,12 @@ static void rampStep() {
     }
     float k = stopSpeed > 0.0f ? speed / stopSpeed : 0.0f;  // both wheels in proportion
     for (uint8_t i = 0; i < NUM_DRIVES; i++) cmdNow[i] = done ? 0 : (int32_t)lroundf((float)stopFrom[i] * k);
+  } else if (stepTurn) {
+    int32_t target = abs(rampTo[0]);
+    int32_t speed = TURN_STEP_START_RPM + (int32_t)((millis() - rampStart) / TURN_STEP_MS) * TURN_STEP_RPM;
+    done = speed >= target;
+    for (uint8_t i = 0; i < NUM_DRIVES; i++)
+      cmdNow[i] = done ? rampTo[i] : (rampTo[i] > 0 ? speed : -speed);
   } else {
     float t = (float)(millis() - rampStart);
     float xv = t / (float)durV, xw = t / (float)durW;
