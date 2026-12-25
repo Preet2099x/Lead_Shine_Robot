@@ -19,7 +19,7 @@ static const int      SAVED_SPEED_ADDR  = 0;
 void loadNormalRpm() {
   SavedSpeed s;
   EEPROM.get(SAVED_SPEED_ADDR, s);
-  if (s.magic == SAVED_SPEED_MAGIC && s.rpm >= MIN_NORMAL_RPM && s.rpm <= MAX_NORMAL_RPM) normalRpm = s.rpm;
+  if (s.magic == SAVED_SPEED_MAGIC && s.rpm >= MIN_NORMAL_RPM) normalRpm = min(s.rpm, MAX_NORMAL_RPM);  // cap an older, higher value
 }
 
 static void saveNormalRpm() {
@@ -54,18 +54,28 @@ static Wheels straightGroup(int pwmL, int pwmR) {
 }
 
 // The outer wheel IS the straight speed (100 % of NORMAL / BOOST rpm); the inner wheel (left if `leftInner`)
-// is slowed to a share of it, so going from straight to an arc only slows the inner wheel.
+// is slowed below it, so going from straight to an arc only slows the inner wheel. Up to NORMAL_RPM the inner
+// wheel is innerPct of the outer; above it the difference between the wheels grows by only ARC_SPEED_SCALE, so
+// arcs (the sharp ones most) get gentler the faster the robot goes. The sharp tier (x7-x0) also slows BOTH
+// wheels: its outer wheel never exceeds SHARP_ARC_MAX_RPM.
 static Wheels arc(const int innerPct[3], int cmd, int lo, int dir, bool leftInner) {
-  int inner = innerPct[tierOf(cmd, lo)];
+  int tier = tierOf(cmd, lo);
+  int inner = innerPct[tier];
   int32_t rpm = straightBoost ? BOOST_RPM : normalRpm;
-  return leftInner ? Wheels{dir * inner, dir * 100, rpm, 100} : Wheels{dir * 100, dir * inner, rpm, 100};
+  if (tier == 2) rpm = min(rpm, SHARP_ARC_MAX_RPM);
+  int32_t turnRpm = min(rpm, NORMAL_RPM + (int32_t)lroundf((float)(rpm - NORMAL_RPM) * ARC_SPEED_SCALE));
+  int outer = dir * (int)rpm;
+  int slow = dir * (int)(rpm - (100 - inner) * turnRpm / 100);
+  return leftInner ? Wheels{slow, outer, 1, 1} : Wheels{outer, slow, 1, 1};  // values are already rpm
 }
 
-// dir +1: L forward / R backward. Turbo: old PWM 180 = TURBO_TURN_RPM; normal uses the straight scale.
+// dir +1: L forward / R backward. Turbo: old PWM 180 = TURBO_TURN_RPM; normal starts from the straight scale at
+// NORMAL_RPM and follows only TURN_SPEED_SCALE of any 61 / 71 change.
 static Wheels turnInPlace(int cmd, int lo, int dir) {
   int t = tierOf(cmd, lo);
   if (turnBoost) return {dir * TURN_PWM[t][0], -dir * TURN_PWM[t][0], TURBO_TURN_RPM, 180};
-  return {dir * TURN_PWM[t][1], -dir * TURN_PWM[t][1], normalRpm, 200};
+  int32_t rpm = NORMAL_RPM + (int32_t)lroundf((float)(normalRpm - NORMAL_RPM) * TURN_SPEED_SCALE);
+  return {dir * TURN_PWM[t][1], -dir * TURN_PWM[t][1], rpm, 200};
 }
 
 static Wheels followTurn(int cmd, int lo, int dir) {
@@ -378,6 +388,12 @@ static uint8_t  lastBrakeMask = 0;              // wheel brake (62 / 72) of the 
 static bool      stopping = false;              // the current curve is a stop (stopCurve instead of the S-curve)
 static StopCurve stopCurve;                     // runs the faster wheel's speed down to 0
 static float     stopSpeed = 0;                 // that wheel's speed when the stop began
+static bool      suddenKillPending = false;    // torque cut scheduled (sudden stop, or end of a 1 / 2 stop)
+static uint32_t  suddenKillAt = 0;
+static uint32_t  fixedStopMs = 0;               // length of the current 1 / 2 S-curve stop
+static bool      fixedStop = false;             // this stop is the fixed-time S-curve (stopping out of 1 / 2)
+static int       lastMoveCmd = 0;               // motion command of the latest non-zero target
+static int       stoppingFromCmd = 0;           // ...and of the one before the target now being started
 static int32_t   stopFrom[NUM_DRIVES];          // both drive speeds when the stop began
 static float     accelNow[NUM_DRIVES] = {0};    // change of the commanded drive speeds, rpm/s (0 when steady)
 static uint32_t  stepMs = 0;                    // time of the last curve step
@@ -413,6 +429,18 @@ static void startStop() {
     rampTo[i] = 0;
   }
   stopSpeed = (float)abs(cmdNow[ref]);
+  fixedStop = SCURVE_STOP && (stoppingFromCmd == 1 || stoppingFromCmd == 2);
+  if (fixedStop) {
+    fixedStopMs = SCURVE_STOP_MS;
+    if (stoppingFromCmd == 1)  // own time, longer (softer) the faster it was going
+      fixedStopMs = CMD1_STOP_MS + (uint32_t)(constrain(stopSpeed - CMD1_STOP_FROM_RPM, 0.0f, (float)MAX_NORMAL_RPM - CMD1_STOP_FROM_RPM)
+                                * CMD1_STOP_EXTRA_MS_PER_RPM);
+    durV = durW = fixedStopMs;
+    float peak = sCurvePeak() * stopSpeed * 1000.0f / fixedStopMs;
+    for (Drive &d : drives)
+      if (d.online) setRamp(d, (uint32_t)max(200.0f, peak * DRIVE_RAMP_MARGIN));
+    return;
+  }
   float braking = cmdNow[ref] >= 0 ? -accelNow[ref] : accelNow[ref];  // + = already slowing down
   stopCurve.begin(stopSpeed, constrain(braking, -ACCEL_RPM_PER_S * 1.5f, STOP_DECEL_RPM_PER_S));
 
@@ -470,10 +498,25 @@ static void startRamp(const int32_t want[NUM_DRIVES], uint8_t fastMask = 0) {
       t = max(t, f ? fabsf((float)(want[i] - cmdNow[i])) * 1000.0f / BRAKE_RELEASE_RPM_PER_S
                    : changeMs(cmdNow[i], want[i]));
     }
-    durV = durW = clampMs(t, fast ? BRAKE_RELEASE_MIN_MS : RAMP_MIN_MS);
+    durV = durW = fromRest ? (canonicalCmd(motionCmd) == 2 ? CMD2_START_RAMP_MS : START_RAMP_MS) : clampMs(t, fast ? BRAKE_RELEASE_MIN_MS : RAMP_MIN_MS);
   } else {                 // moving -> moving: smooth forward speed, fast steering
     durV = clampMs(changeMs((int32_t)lroundf(vFrom), (int32_t)lroundf(vTo)), RAMP_MIN_MS);
     durW = clampMs(fabsf(wTo - wFrom) * 1000.0f / STEER_RPM_PER_S, STEER_MIN_MS);
+  }
+
+  // Driving or arcing -> in-place turn (11-30): shed the forward speed on one S-curve, longer the faster it is,
+  // so the heavy front end does not tip the robot
+  if (motionCmd >= 11 && motionCmd <= 30 && fabsf(vFrom) >= 1.0f) {
+    sharedCurve = true;
+    bool back = vFrom < 0.0f;  // backward (2, 211-230) may brake harder: it does not load the heavy front the same way
+    durV = durW = clampMs(fabsf(vFrom) * 1000.0f / (back ? TURN_ENTRY_BACK_RPM_PER_S : TURN_ENTRY_RPM_PER_S),
+                          back ? TURN_ENTRY_BACK_MIN_MS : TURN_ENTRY_MIN_MS);
+  }
+
+  // Command 1 speeds up CMD1_ACCEL_SCALE x faster
+  if (!fast && canonicalCmd(motionCmd) == 1 && fabsf(vTo) > fabsf(vFrom)) {
+    durV = (uint32_t)((float)durV / CMD1_ACCEL_SCALE);
+    if (sharedCurve) durW = durV;
   }
 
   // Speeding up (same direction) into the high-speed range: ease off as the speed rises (see buildShape)
@@ -515,8 +558,16 @@ static void rampStep() {
 
   bool done;
   if (stopping) {
-    done = stopCurve.step(dt);
-    float k = stopSpeed > 0.0f ? stopCurve.v / stopSpeed : 0.0f;  // both wheels in proportion
+    float speed;  // the faster wheel's speed right now
+    if (fixedStop) {
+      uint32_t t = millis() - rampStart;
+      done = t >= fixedStopMs;
+      speed = done ? 0.0f : stopSpeed * (1.0f - sCurve((float)t / fixedStopMs));
+    } else {
+      done = stopCurve.step(dt);
+      speed = stopCurve.v;
+    }
+    float k = stopSpeed > 0.0f ? speed / stopSpeed : 0.0f;  // both wheels in proportion
     for (uint8_t i = 0; i < NUM_DRIVES; i++) cmdNow[i] = done ? 0 : (int32_t)lroundf((float)stopFrom[i] * k);
   } else {
     float t = (float)(millis() - rampStart);
@@ -546,7 +597,10 @@ static void rampStep() {
     startRamp(pending);
     return;
   }
-  if (killAtEnd) {
+  if (killAtEnd && fixedStop) {  // 1 / 2: the motors lag a little, so cut torque shortly after, not at once
+    suddenKillPending = true;
+    suddenKillAt = millis() + STOP_HOLD_MS;
+  } else if (killAtEnd) {
     writeControlwordAll(0x0000);  // zero speed is already applied; now cut the power stage
     Serial.println("Drives disabled (stop)");
   }
@@ -556,8 +610,6 @@ static void rampStep() {
 // No S-curve: zero speed goes out at once and the drives' own ramp is set to its maximum
 // (HARD_STOP_RPM_PER_S), so each motor brakes as hard as the drive allows (its torque limit).
 // The drives keep torque on while braking; with KILL_ON_STOP they are disabled SUDDEN_STOP_KILL_MS later.
-static bool     suddenKillPending = false;
-static uint32_t suddenKillAt = 0;
 
 static void suddenStop() {
   static const int32_t zero[NUM_DRIVES] = {0};
@@ -577,7 +629,7 @@ static void suddenKillTick() {
   suddenKillPending = false;
   if (ramping || !allZero(cmdNow)) return;
   writeControlwordAll(0x0000);
-  Serial.println("Drives disabled (sudden stop)");
+  Serial.println("Drives disabled (delayed, after stop)");
 }
 
 // Starts moving towards a new target `want`. The wheel in `brakeMask` (bit 0 = L, bit 1 = R) is stopped at
@@ -587,6 +639,8 @@ static void beginMotion(const int32_t want[NUM_DRIVES], uint8_t brakeMask = 0) {
   suddenKillPending = false;  // a new motion takes over
   uint8_t released = lastBrakeMask & ~brakeMask;  // wheels the brake just let go: back to speed fast
   lastBrakeMask = brakeMask;
+  stoppingFromCmd = lastMoveCmd;
+  if (!allZero(want)) lastMoveCmd = canonicalCmd(motionCmd);
   for (uint8_t i = 0; i < NUM_DRIVES; i++) goalNow[i] = want[i];
 
   if (brakeMask) {

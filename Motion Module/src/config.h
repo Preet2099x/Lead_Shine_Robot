@@ -15,8 +15,15 @@ static const uint8_t  I2C_ADDRESS      = 0x72;
 static const int32_t  NORMAL_RPM       = 500;       // normal speed at power-up: straight 1/2; also scales normal turns and arcs
 static const int32_t  RPM_STEP         = 100;       // 61 lowers / 71 raises the normal speed by this much
 static const int32_t  MIN_NORMAL_RPM   = 100;
-static const int32_t  MAX_NORMAL_RPM   = 3000;      // the motor's own max (2711h) still caps the wheels
-static const int32_t  BOOST_RPM        = 1000;      // straight 1/2 with boost (65); also scales boosted arcs
+static const int32_t  MAX_NORMAL_RPM   = 2000;      // the motor's own max (2711h) still caps the wheels
+static const float    TURN_SPEED_SCALE = 0.3;       // how much of a 61 / 71 change in-place turns 11-30 follow
+                                                    // (1.0 = same proportion as straight 1/2, 0 = turns never change)
+static const float    ARC_SPEED_SCALE  = 0.5;       // above NORMAL_RPM, how much of the extra speed adds to the wheel
+                                                    // difference in arcs 111-130 / 211-230 (1.0 = same shape
+                                                    // at every speed, 0 = turn rate stops rising)
+static const int32_t  SHARP_ARC_MAX_RPM = 1500;     // fastest outer wheel in the sharp arcs (117-120, 127-130, 217-220,
+                                                    // 227-230); gentler arcs keep the full speed
+static const int32_t  BOOST_RPM        = 1000;     // straight 1/2 with boost (65); also scales boosted arcs
 static const int32_t  TURBO_TURN_RPM   = 700;       // fastest in-place turn with turbo turn (66)
 
 // ---- Speed changes (start, speed up, slow down, stop, reverse) ----
@@ -28,15 +35,14 @@ static const int32_t  TURBO_TURN_RPM   = 700;       // fastest in-place turn wit
 // eases off as the speed rises (firm at low speed, gentle near the top - no hard arrival at high speed).
 // Slowing down to a lower speed takes DECEL_TIME_RATIO x the plain acceleration time (not scaled).
 // Stopping (to 0) has its own curve, see STOP_* below.
-// Example with the defaults: 0 -> 500 in 0.5 s, 0 -> 700 in 0.7 s (unchanged), 0 -> 1000 in 1.5 s,
-// 0 -> 1500 in 3.8 s.
-static const float    ACCEL_RPM_PER_S      = 1000;  // average acceleration (speed change / time) at low speed
-static const float    ACCEL_HIGH_RPM_PER_S = 470;   // ...at TAPER_HIGH_RPM and above
+// Starting from standstill is the exception: it always takes START_RAMP_MS, whatever the target speed.
+static const float    ACCEL_RPM_PER_S      = 1500;  // average acceleration (speed change / time) at low speed
+static const float    ACCEL_HIGH_RPM_PER_S = 700;   // ...at TAPER_HIGH_RPM and above
 static const float    TAPER_LOW_RPM        = 700;   // full rate up to this speed
 static const float    TAPER_HIGH_RPM       = 1500;  // ACCEL_HIGH_RPM_PER_S from this speed up
 static const float    HIGH_ACCEL_TIME_SCALE = 1.2;  // speed-ups to high speed take this much longer (1.2 = +20%);
 static const float    HIGH_ACCEL_FULL_RPM  = 1000;  // ...fully from this speed, blended in from TAPER_LOW_RPM. 1.0 = off
-static const float    DECEL_TIME_RATIO     = 0.5;   // deceleration time / acceleration time (0.5 = stops twice as fast)
+static const float    DECEL_TIME_RATIO     = 0.75;  // deceleration time / acceleration time (0.75 = slowing is a quarter quicker)
 static const float    CURVE_JERK_FRACTION  = 0.25;  // share of the curve spent in EACH jerk phase (0.05..0.5).
                                                     // Higher = softer start/end but higher peak; 0.5 = no constant part.
                                                     // Peak acceleration = average / (1 - this): 0.25 -> 1.33 x average.
@@ -44,11 +50,23 @@ static const float    CURVE_JERK_FRACTION  = 0.25;  // share of the curve spent 
 // Jerk-limited stop with fixed braking limits (stop_curve.h), so it fits any speed: braking builds up over
 // STOP_JERK_MS, holds at STOP_DECEL_RPM_PER_S, then eases off at the same jerk (soft landing). Motor rpm,
 // measured on the faster wheel; the other wheel stays in proportion, so an arc stops along its path.
-// Stop times with the defaults: 200 rpm 0.23 s, 500 rpm 0.37 s, 1000 rpm 0.54 s, 2000 rpm 0.88 s.
-static const float    STOP_DECEL_RPM_PER_S = 3000;  // strongest braking. Higher = shorter stop at high speed
-static const float    STOP_JERK_MS         = 170;   // time to build up to that. Higher = softer (and longer) stop
+// Stop times with the defaults: 200 rpm 0.36 s, 500 rpm 0.6 s, 1000 rpm 0.87 s, 2000 rpm 1.4 s,
+// 3000 rpm 2.0 s.
+static const float    STOP_DECEL_RPM_PER_S = 1800;  // strongest braking. Higher = shorter stop at high speed
+static const float    STOP_JERK_MS         = 300;   // time to build up to that. Higher = softer (and longer) stop
 static const float    STOP_TAIL_MS         = 40;    // very end of the landing: higher = gentler, longer last bit
 static const float    STOP_END_RPM         = 10;    // below this the wheel is set to 0
+
+// ---- S-curve stop, ONLY when stopping (or reversing) out of commands 1 / 2, straight fwd / back ----
+// Used instead of the stop curve above: one S-curve from the current speed to 0 in a fixed time, from any speed.
+// Speed left at 0 / 25 / 50 / 75 / 100 % of the time: 100 / 83 / 50 / 17 / 0 % (with CURVE_JERK_FRACTION 0.25).
+static const bool     SCURVE_STOP          = true;  // false = 1 / 2 use the stop curve above too
+static const uint32_t SCURVE_STOP_MS       = 1000;
+// Command 1 only: CMD1_STOP_MS, longer above CMD1_STOP_FROM_RPM: 2000 rpm -> 1.0 s + 1000 x 0.4 = 1.4 s.
+static const uint32_t CMD1_STOP_MS               = 1000;
+static const float    CMD1_STOP_FROM_RPM         = 1000;
+static const float    CMD1_STOP_EXTRA_MS_PER_RPM = 0.4;
+static const uint32_t STOP_HOLD_MS         = 200;   // 1 / 2: keep torque on this long after reaching 0
 
 // Steering while moving: the speed DIFFERENCE between the wheels ((L - R) / 2) changes at this average rate,
 // separately from the forward speed. High = the robot stops / starts curving almost at once when you
@@ -58,9 +76,19 @@ static const float    STOP_END_RPM         = 10;    // below this the wheel is s
 // wheel holds NORMAL / BOOST rpm, only the inner wheel changes) keep both wheels in proportion instead.
 static const float    STEER_RPM_PER_S      = 2000;  // lower = softer steering changes, but more leftover arcing
 static const uint32_t STEER_MIN_MS         = 60;    // shortest steering change
+static const uint32_t START_RAMP_MS        = 2000;  // every start from standstill takes exactly this, whatever the
+                                                    // target speed (straight, turns, arcs, after a reversal)
+static const uint32_t CMD2_START_RAMP_MS   = 2700;  // command 2 starts from standstill more gently than START_RAMP_MS
+static const float    CMD1_ACCEL_SCALE     = 1.5;   // command 1 speeds up this much faster (1.5 = +50% acceleration)
+// Driving / arc -> turn 11-30: time = forward speed / this rate, but at least TURN_ENTRY_MIN_MS.
+static const float    TURN_ENTRY_RPM_PER_S = 1100;  // average slow-down rate, LOWER = smoother
+static const uint32_t TURN_ENTRY_MIN_MS    = 600;
+static const float    TURN_ENTRY_BACK_RPM_PER_S = 2200;  // the same two settings when driving BACKWARD
+static const uint32_t TURN_ENTRY_BACK_MIN_MS    = 300;
 static const uint32_t RAMP_MIN_MS          = 80;    // shortest speed change
-static const uint32_t RAMP_MAX_MS          = 8000;  // longest speed change (was 3000: that squeezed speed-ups above
-                                                    // ~1400 rpm and made them HARDER than intended)
+static const uint32_t RAMP_MAX_MS          = 2000;  // longest speed change: any speed is reached within this.
+                                                    // Changes that would take longer are squeezed into it, so they
+                                                    // accelerate HARDER (0 -> 3000 rpm: about 2.5x the rate above)
 static const uint32_t RAMP_TICK_MS         = 10;    // new target this often along the curve
 static const float    DRIVE_RAMP_MARGIN    = 1.5;   // the drive's own ramp (6083h/6084h) = curve peak x this, so it
                                                     // smooths the 10 ms steps into straight lines instead of jumping

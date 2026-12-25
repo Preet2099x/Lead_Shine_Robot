@@ -34,6 +34,7 @@
  * Speeds (motor rpm):
  *   straight 1/2         500 normal, 1000 boost                  (NORMAL_RPM, BOOST_RPM)
  *   in-place turns       150 / 200 / 300 normal, 311 / 466 / 700 turbo   (TURBO_TURN_RPM = fast tier)
+ *                        61 / 71 change normal turns by only TURN_SPEED_SCALE of the proportional amount
  *   Straight and turn codes are the old module's PWM table rescaled, so they keep their old left/right proportions:
  *   normal: PWM 200 -> NORMAL_RPM, boost: PWM 255 -> BOOST_RPM, turbo turn: PWM 180 -> TURBO_TURN_RPM.
  *
@@ -41,7 +42,7 @@
  * ratio IS the curve now (with PWM, a low inner PWM under load sagged and the arc came out tighter). The OUTER
  * wheel always keeps the straight speed (NORMAL_RPM, or BOOST_RPM with boost) and the INNER wheel is slowed to
  * a share of it (ARC_INNER_PCT_* in command.cpp = the old inner/outer ratios), e.g. at 500 rpm 117 = outer 500
- * / inner 165 rpm, a firm 1:3 arc. Straight <-> arc therefore only changes the inner wheel; the outer one holds.
+ * / inner 165 rpm, a firm 1:3 arc. Above NORMAL_RPM arcs get gentler (ARC_SPEED_SCALE in config.h). Straight <-> arc therefore only changes the inner wheel; the outer one holds.
  * Speed changes (start, speed up, slow down, reverse, stop): the Teensy moves the commanded speed along a
  * jerk-limited S-curve (smooth jerk-in, constant acceleration, smooth jerk-out), a new target every
  * RAMP_TICK_MS. The time adapts to the change: gentler at high speed, and slowing down takes DECEL_TIME_RATIO

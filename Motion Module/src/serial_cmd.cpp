@@ -15,7 +15,7 @@ static uint32_t lastKeep = 0;
 
 static void printHelp() {
   Serial.println("Serial commands (type, then Enter):");
-  Serial.println("  <number>  motion code, held until you change it (e.g. 1 fwd, 2 back, 3/4 slow, 11-20 turn L, 21-30 turn R,");
+  Serial.println("  <number>  motion code, held until you change it (e.g. 1 back, 2 fwd, 3/4 slow, 11-20 turn L, 21-30 turn R,");
   Serial.println("            111-130 / 211-230 arcs, 61 / 71 speed -/+ (saved), 65 boost, 66 turbo turn)");
   Serial.println("  0 or s    stop (S-curve)");
   Serial.printf("  %d        EMERGENCY ON : sudden stop, pin %u HIGH, motion ignored until %d\n", EMERGENCY_ON_CODE,
